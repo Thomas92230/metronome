@@ -5,13 +5,37 @@ let nextNoteTime = 0;
 let isPlaying = false;
 let tempo = 120;
 
+// Scheduler timing
 const lookahead = 25; // ms
 const scheduleAheadTime = 0.1; // secondes
 let timerID: number | null = null;
 
-// Gestion des temps
+type Subdivision = "quarter" | "eighth" | "triplet";
+
+let subdivision: Subdivision = "quarter";
+let subdivisionIndex = 0;
+
+let tempoRamp: {
+  enabled: boolean;
+  targetBpm: number;
+  step: number;
+  everyBars: number;
+} | null = null;
+
+let barCount = 0;
+
+// Rythme
 let currentBeat = 0;
-const beatsPerBar = 4;
+let beatsPerBar = 4;
+
+// Count-in
+const COUNT_IN_BEATS = 4;
+let countInRemaining = 0;
+
+// ✅ MULTI LISTENERS SAFE
+const beatListeners = new Set<
+  (beat: number, isAccent: boolean) => void
+>();
 
 /**
  * AudioContext (créé après interaction utilisateur)
@@ -24,17 +48,28 @@ function getAudioContext() {
 }
 
 /**
- * Joue un clic (accentué ou normal)
+ * Joue un clic selon le type
  */
-function playClick(time: number, isAccent: boolean) {
+function playClick(
+  time: number,
+  type: "normal" | "accent" | "count-in"
+) {
   const ctx = getAudioContext();
 
   const osc = ctx.createOscillator();
   const gain = ctx.createGain();
 
-  // Accent sur le temps 1
-  osc.frequency.value = isAccent ? 1500 : 1000;
-  gain.gain.setValueAtTime(isAccent ? 1 : 0.6, time);
+  if (type === "accent") {
+    osc.frequency.value = 1500;
+    gain.gain.setValueAtTime(1, time);
+  } else if (type === "count-in") {
+    osc.frequency.value = 1800;
+    gain.gain.setValueAtTime(0.9, time);
+  } else {
+    osc.frequency.value = 1000;
+    gain.gain.setValueAtTime(0.6, time);
+  }
+
   gain.gain.exponentialRampToValueAtTime(0.001, time + 0.05);
 
   osc.connect(gain);
@@ -48,27 +83,67 @@ function playClick(time: number, isAccent: boolean) {
  * Passe au temps suivant
  */
 function nextNote() {
-  const secondsPerBeat = 60.0 / tempo;
-  nextNoteTime += secondsPerBeat;
+  const effectiveTempo = tempo;
 
-  currentBeat = (currentBeat + 1) % beatsPerBar;
+  const beatsPerSecond = effectiveTempo / 60;
+  const secondsPerBeat = 1 / beatsPerSecond;
+
+  let notesPerBeat = 1;
+  if (subdivision === "eighth") notesPerBeat = 2;
+  if (subdivision === "triplet") notesPerBeat = 3;
+
+  const secondsPerNote = secondsPerBeat / notesPerBeat;
+
+  nextNoteTime += secondsPerNote;
+
+  subdivisionIndex++;
+
+  if (subdivisionIndex >= notesPerBeat) {
+    subdivisionIndex = 0;
+    currentBeat = (currentBeat + 1) % beatsPerBar;
+  }
 }
 
 /**
- * Scheduler précis
+ * Faut-il jouer le count-in ?
+ */
+function shouldPlayCountIn() {
+  return countInRemaining > 0;
+}
+
+/**
+ * Scheduler précis (cœur du moteur)
  */
 function scheduler() {
   const ctx = getAudioContext();
 
   while (nextNoteTime < ctx.currentTime + scheduleAheadTime) {
-    const isAccent = currentBeat === 0;
-    playClick(nextNoteTime, isAccent);
+    let clickType: "normal" | "accent" | "count-in" = "normal";
+
+    const isAccent = currentBeat === 0 && subdivisionIndex === 0;
+
+    if (isAccent) clickType = "accent";
+
+    if (
+      shouldPlayCountIn() &&
+      currentBeat >= beatsPerBar - COUNT_IN_BEATS
+    ) {
+      clickType = "count-in";
+      countInRemaining--;
+    }
+
+    // ✅ SYNCHRO UI SAFE
+    beatListeners.forEach((listener) => {
+      listener(currentBeat, isAccent);
+    });
+
+    playClick(nextNoteTime, clickType);
     nextNote();
   }
 }
 
 /**
- * Démarrer
+ * Démarrer le métronome
  */
 export function startMetronome(bpm: number) {
   if (isPlaying) return;
@@ -77,14 +152,16 @@ export function startMetronome(bpm: number) {
   const ctx = getAudioContext();
 
   currentBeat = 0;
+  subdivisionIndex = 0;
   nextNoteTime = ctx.currentTime + 0.05;
-  isPlaying = true;
+  countInRemaining = COUNT_IN_BEATS;
 
+  isPlaying = true;
   timerID = window.setInterval(scheduler, lookahead);
 }
 
 /**
- * Arrêter
+ * Arrêter le métronome
  */
 export function stopMetronome() {
   if (!isPlaying) return;
@@ -102,4 +179,34 @@ export function stopMetronome() {
  */
 export function setTempo(bpm: number) {
   tempo = bpm;
+}
+
+/**
+ * Modifier la signature rythmique
+ */
+export function setTimeSignature(beats: number) {
+  beatsPerBar = beats;
+}
+
+/**
+ * ✅ UI → abonnement SAFE
+ */
+export function onBeat(
+  callback: (beat: number, isAccent: boolean) => void
+) {
+  beatListeners.add(callback);
+
+  // 🔥 cleanup OBLIGATOIRE pour React
+  return () => {
+    beatListeners.delete(callback);
+  };
+}
+
+export function setSubdivision(value: Subdivision) {
+  subdivision = value;
+}
+
+export function setTempoRamp(ramp: typeof tempoRamp) {
+  tempoRamp = ramp;
+  barCount = 0;
 }
